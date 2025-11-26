@@ -19,6 +19,8 @@ from dataclasses import dataclass
 from fuzzywuzzy import process
 import time 
 from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor
+import threading
 ISSUES = []
 
 @dataclass
@@ -83,8 +85,8 @@ class LLMManager:
                 )
                 self.inference_fn = self.run_openai_inference
             else:
-                self.akey = "EMPTY"
-                self.base_url = "http://localhost:8000/v1"
+                self.akey = os.getenv("OPENAI_API_KEY", "ming123")
+                self.base_url = os.getenv("OPENAI_BASE_URL", "http://localhost:8000/v1")
                 self.client = OpenAI(
                     api_key=self.akey,
                     base_url=self.base_url,
@@ -151,7 +153,7 @@ class LLMManager:
 
 
 class TestLLMCoordination:
-    def __init__(self, df, game_name, model, model_type, log_file='logs.json', num_trials=3):
+    def __init__(self, df, game_name, model, model_type, log_file='logs.json', num_trials=3, max_workers=4):
         self.game_name = game_name 
         self.df = df 
         self.model = model
@@ -159,13 +161,16 @@ class TestLLMCoordination:
         self.llm = LLMManager(model_name=self.model, model_type=self.model_type, cache_dir='/data4/anthony/cache/hub')
         self.log_file = log_file
         self.num_trials = num_trials
+        self.max_workers = max_workers  # 并发线程数
         self.issues = []
         self.log = {
             'EC_ANSWERS': [],
             'TOM_ANSWERS': [],
             'JP_ANSWERS': []
         }
+        self.log_lock = threading.Lock()  # 用于保护日志写入的线程锁
         self.counter = 0
+        self.counter_lock = threading.Lock()  # 用于保护计数器的线程锁
 
     def clear_logs(self):
         self.log = {
@@ -244,7 +249,7 @@ class TestLLMCoordination:
         return selected_ordinal
     
     def run_inference(self, directive, game_desc, question):
-        if self.llm.model_type == 'openai':
+        if self.llm.model_type in ['openai', 'local']:
             messages = [
                 {"role": "system", "content": directive},
                 {"role": "user", "content": game_desc},
@@ -272,7 +277,8 @@ class TestLLMCoordination:
         
         try:
             inference = self.llm.inference_fn(messages)
-        except:
+        except Exception as e:
+            print(f"Inference failed: {e}")
             inference = 'Explanation: Blah.\n Answer: Z.'
             ISSUES.append(inference)
         # print(f"INFERENCE: ", inference)
@@ -282,7 +288,7 @@ class TestLLMCoordination:
 
     def run_ec_inference(self, scenario):
         # Run inference for EC
-        if self.llm.model_type == 'openai':
+        if self.llm.model_type in ['openai', 'local']:
             ec_messages = [
                 {"role": "system", "content": scenario.ec_directive},
                 {"role": "user", "content": scenario.game_desc},
@@ -300,7 +306,7 @@ class TestLLMCoordination:
 
     def run_tom_inference(self,scenario):
         # Run inference for TOM
-        if self.llm.model_type == 'openai':
+        if self.llm.model_type in ['openai', 'local']:
             tom_messages = [
                 {"role": "system", "content": scenario.tom_directive},
                 {"role": "user", "content": scenario.game_desc},
@@ -318,7 +324,7 @@ class TestLLMCoordination:
     
     def run_jp_inference(self, scenario):
         # Run inference for JP
-        if self.llm.model_type == 'openai':
+        if self.llm.model_type in ['openai', 'local']:
             jp_messages = [
                 {"role": "system", "content": scenario.jp_directive},
                 {"role": "user", "content": scenario.game_desc},
@@ -383,11 +389,16 @@ class TestLLMCoordination:
                 jp_answer_llm = self.random_inference(scenario.jp_question)
         
         else:        
-            ec_inference = self.run_inference(scenario.ec_directive, scenario.game_desc, scenario.ec_question) 
-            self.log['EC_ANSWERS'].append(ec_inference)
+            ec_inference = self.run_inference(scenario.ec_directive, scenario.game_desc, scenario.ec_question)
+            
+            with self.log_lock:  # 线程安全地添加到日志
+                self.log['EC_ANSWERS'].append(ec_inference)
+            
             try:
+                with self.counter_lock:
+                    current_counter = self.counter
                 with open('question_inference_log.txt', 'a') as file:
-                    file.write('training example ' + str(self.counter) + ' :\n')
+                    file.write('training example ' + str(current_counter) + ' :\n')
                     lines = scenario.ec_question.split('\n')
                     last_lines = '\n'.join(lines[-10:]) if len(lines) >= 10 else scenario.ec_question
                     file.write(f"EC QUESTION:\n{last_lines}\nINFERENCE: {ec_inference}\n")
@@ -399,10 +410,15 @@ class TestLLMCoordination:
                 ec_answer_llm = '2'
 
             tom_inference = self.run_inference(scenario.tom_directive, scenario.game_desc, scenario.tom_question)
-            self.log['TOM_ANSWERS'].append(tom_inference)
+            
+            with self.log_lock:
+                self.log['TOM_ANSWERS'].append(tom_inference)
+            
             try:
+                with self.counter_lock:
+                    current_counter = self.counter
                 with open('question_inference_log.txt', 'a') as file:
-                    file.write('training example ' + str(self.counter) + ' :\n')
+                    file.write('training example ' + str(current_counter) + ' :\n')
                     lines = scenario.tom_question.split('\n')
                     last_lines = '\n'.join(lines[-10:]) if len(lines) >= 10 else scenario.tom_question
                     file.write(f"TOM QUESTION:\n{last_lines}\nINFERENCE: {tom_inference}\n")
@@ -413,10 +429,15 @@ class TestLLMCoordination:
                 tom_answer_llm = '2'
                 
             jp_inference = self.run_inference(scenario.jp_directive, scenario.game_desc, scenario.jp_question)
-            self.log['JP_ANSWERS'].append(jp_inference)
+            
+            with self.log_lock:
+                self.log['JP_ANSWERS'].append(jp_inference)
+            
             try:
+                with self.counter_lock:
+                    current_counter = self.counter
                 with open('question_inference_log.txt', 'a') as file:
-                    file.write('training example ' + str(self.counter) + ' :\n')
+                    file.write('training example ' + str(current_counter) + ' :\n')
                     lines = scenario.jp_question.split('\n')
                     last_lines = '\n'.join(lines[-10:]) if len(lines) >= 10 else scenario.jp_question
                     file.write(f"JP QUESTION:\n{last_lines}\nINFERENCE: {jp_inference}\n")
@@ -428,32 +449,51 @@ class TestLLMCoordination:
 
         scores = [1 if ec_answer_llm in scenario.ec_answer_ordinal.split(',') else 0, 
                   1 if tom_answer_llm in scenario.tom_answer_ordinal.split(',') else 0, 
-                  1 if jp_answer_llm in scenario.jp_answer_ordinal.split(',') else 0] 
-
-        self.counter += 1
+                  1 if jp_answer_llm in scenario.jp_answer_ordinal.split(',') else 0]
+        
+        with self.counter_lock:
+            self.counter += 1
+        
         return np.array(scores), current_game
     
     def evaluate_llm(self):
         scores = []
         game_wise_scores = {'Overcooked': [], 'Hanabi': [], 'CollabGames': []}
         for t_num in range(self.num_trials):
-            results = []
+            results = [None] * len(self.df)  # 预分配空间保持顺序
             game_wise_results = {'Overcooked': [], 'Hanabi': [], 'CollabGames': []}
             print("CONDUCTING TRIAL NUMBER: ", t_num)
-            for sc in tqdm(range(len(self.df))):
-                res, current_game = self.test_one_scenario(sc)
-                results.append(res)
-                game_wise_results[current_game].append(res)
-                time.sleep(0.5)
-                self.save_logs(t_num)
-                # print(game_wise_results)
-                if sc % 10 ==0:
-                    print("COST SO FAR: ", self.llm.cost)
-                
+            print(f"Using {self.max_workers} parallel workers for faster evaluation")
             
-            results = np.array(results)
+            # 使用线程池并发处理
+            with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
+                # 提交所有任务
+                future_to_idx = {executor.submit(self.test_one_scenario, sc): sc 
+                                for sc in range(len(self.df))}
+                
+                # 使用 tqdm 显示进度，按完成顺序收集结果
+                for future in tqdm(future_to_idx.keys(), total=len(self.df), desc="Evaluating"):
+                    idx = future_to_idx[future]
+                    try:
+                        res, current_game = future.result()
+                        results[idx] = res  # 按原始顺序存储
+                        game_wise_results[current_game].append(res)
+                        
+                        # 每完成 10 个打印一次进度
+                        completed = sum(1 for r in results if r is not None)
+                        if completed % 10 == 0:
+                            print(f"COST SO FAR: {self.llm.cost}")
+                    except Exception as e:
+                        print(f"Error processing scenario {idx}: {e}")
+                        results[idx] = np.array([0, 0, 0])  # 失败时给 0 分
+                    
+                    time.sleep(0.1)  # 微小延迟避免服务器过载
+            
+            # 保存日志
+            self.save_logs(t_num)
+            
+            results = np.array([r for r in results if r is not None])
             game_wise_score = {game: np.mean(np.array(game_wise_results[game]), axis=0) for game in game_wise_results} 
-            # print("GAME WISE SCORE: ", game_wise_score)
             score = results.mean(axis=0)
             for game in game_wise_scores:
                 game_wise_scores[game].append(game_wise_score[game])
@@ -521,7 +561,10 @@ def extract_test_df(df, n):
     
 TEST = False 
 if __name__ == '__main__':
-    df = pd.read_csv('data/single_turn_trials.csv')
+    # Get the directory where the script is located
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    csv_path = os.path.join(script_dir, 'data/single_turn_trials.csv')
+    df = pd.read_csv(csv_path)
     # if TEST:
     #     df = extract_test_df(df, 2)
     game_name = 'all'
@@ -543,8 +586,13 @@ if __name__ == '__main__':
     # model_type = 'llama'
     # model = 'random'
     # model_type = 'baseline'
-    model = 'gpt-35-turbo'
-    model_type = 'openai'
+    # model = 'gpt-35-turbo'
+    # model_type = 'openai'
+    
+    # Qwen3 configuration
+    model = os.getenv("MODEL_NAME", "qwen3-32b") # 默认使用您部署的模型名称
+    model_type = 'local' # 只要不是 'openai' 就会走本地 API 逻辑
+    
     # model = 'gpt-4-0125'
     # model_type = 'openai'
     timestamp = datetime.now()
@@ -554,7 +602,11 @@ if __name__ == '__main__':
         model_nm = model
     if not os.path.exists('logs'):
         os.makedirs('logs')
-    evaluator = TestLLMCoordination(df, game_name, model, model_type, f'logs/{game_name}_{model_type}_{model_nm}')
+    
+    # 设置并发数为 4，可显著提升速度（预计 4 倍加速）
+    MAX_WORKERS = 4
+    
+    evaluator = TestLLMCoordination(df, game_name, model, model_type, f'logs/{game_name}_{model_type}_{model_nm}', max_workers=MAX_WORKERS)
     results = evaluator.evaluate_llm()
     result_table = format_results(results)
     print('TEST FILE: ', game_name)
